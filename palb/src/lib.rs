@@ -20,6 +20,9 @@ pub use crate::kbn_sum::KbnSumIteratorExt;
 /// A simple wrapper around `f64` that specifies a total, and hence not IEEE754-compatible, order.
 pub type Floating = OrderedFloat<f64>;
 
+/// Size of the option interval below which the algorithm terminates
+const MINIMAL_INTERVAL_SIZE: Floating = OrderedFloat(1e-15);
+
 /// The value of the objective function for a given line.
 pub fn objective_value(line: PrimalLine, points: &[PrimalPoint]) -> Floating {
     points
@@ -387,6 +390,10 @@ impl L1LineObsState {
 pub struct PalbObsState {
     pub options: [L1LineObsState; 2],
     pub info: SolverInfo,
+    /// Whether the two boundary slopes in `options` are known to bracket a minimizer
+    /// (or one of them is already stationary). While this is `false` the solver is
+    /// still expanding, and the distance between the two slopes says nothing about convergence.
+    pub optimum_bracketed: bool,
 }
 
 impl From<AlgState> for L1LineObsState {
@@ -530,6 +537,11 @@ impl<'a, Delta: StepsizeRule> PalbGen<'a, Vec<(DualLine, Floating)>, Delta> {
     }
 }
 
+#[inline]
+fn minmax<T: Ord>(v1: T, v2: T) -> [T; 2] {
+    if v1 <= v2 { [v1, v2] } else { [v2, v1] }
+}
+
 impl<'a, Buf: AsMut<[(DualLine, Floating)]>, Delta: StepsizeRule> PalbGen<'a, Buf, Delta> {
     pub fn new_with_val_buf(
         some_primal_slope: Floating,
@@ -558,10 +570,11 @@ impl<'a, Buf: AsMut<[(DualLine, Floating)]>, Delta: StepsizeRule> PalbGen<'a, Bu
         } else {
             some_primal_slope
         };
-        let options = [
+
+        let options = minmax(
             some_primal_slope * (Floating::one() + uncertainty.0),
             some_primal_slope * (Floating::one() - uncertainty.0),
-        ]
+        )
         .map(|slope| AlgState::new_with_val_buf(slope, buf_slice, use_exact_subgrad));
         Some(Self {
             points,
@@ -593,6 +606,7 @@ impl<Buf: AsMut<[(DualLine, Floating)]>, Delta: StepsizeRule> PalbGen<'_, Buf, D
         PalbObsState {
             options,
             info: self.info,
+            optimum_bracketed: self.optimum_bracketed(),
         }
     }
 
@@ -610,6 +624,7 @@ impl<Buf: AsMut<[(DualLine, Floating)]>, Delta: StepsizeRule> PalbGen<'_, Buf, D
         PalbObsState {
             options,
             info: self.info,
+            optimum_bracketed: self.optimum_bracketed(),
         }
     }
 
@@ -673,6 +688,7 @@ impl<Buf: AsMut<[(DualLine, Floating)]>, Delta: StepsizeRule> PalbGen<'_, Buf, D
         PalbObsState {
             options,
             info: self.info,
+            optimum_bracketed: self.optimum_bracketed(),
         }
     }
 
@@ -711,7 +727,40 @@ impl<Buf: AsMut<[(DualLine, Floating)]>, Delta: StepsizeRule> PalbGen<'_, Buf, D
         PalbObsState {
             options,
             info: self.info,
+            optimum_bracketed: self.optimum_bracketed(),
         }
+    }
+
+    #[inline]
+    fn optimum_bracketed(&self) -> bool {
+        let [a, b] = &self.options;
+        match (a.subgrad.uniform_sign(), b.subgrad.uniform_sign()) {
+            // a stationary boundary is trivially a "bracket"
+            (Sign::Zero, _) | (_, Sign::Zero) => true,
+            // Both orders are needed: the initial `options` are not sorted by slope.
+            (Sign::Pos, Sign::Neg) | (Sign::Neg, Sign::Pos) => true,
+            (Sign::Pos, Sign::Pos) | (Sign::Neg, Sign::Neg) => false,
+        }
+    }
+}
+
+impl<Buf: AsMut<[(DualLine, Floating)]>, Delta: StepsizeRule> PalbGen<'_, Buf, Delta> {
+    /// Runs the solver until it has converged or `max_steps` iterations have been performed
+    /// and returns the last observed state (`None` only if `max_steps == 0`).
+    ///
+    /// Convergence means that the solver stopped by itself (stationary point found), or that
+    /// the interval is tiny *and* known to bracket a minimizer.
+    pub fn run_to_convergence(
+        self,
+        max_steps: usize,
+        minimal_interval_size: Floating,
+    ) -> Option<PalbObsState> {
+        self.take(max_steps) // at most this many iterations, then we bail out
+            .take_until(|s| {
+                s.optimum_bracketed
+                    && (s.options[0].slope - s.options[1].slope).abs() < minimal_interval_size
+            }) // stop iteration once the interval gets *tiny* (if that ever happens)
+            .last()
     }
 }
 
@@ -753,6 +802,7 @@ impl<Buf: AsMut<[(DualLine, Floating)]>, Delta: StepsizeRule> Iterator for PalbG
                 Some(PalbObsState {
                     options: [L1LineObsState::from(*a), L1LineObsState::from(*b)],
                     info: self.info,
+                    optimum_bracketed: self.optimum_bracketed(),
                 })
             }
             (Sign::Pos, Sign::Neg) | (Sign::Neg, Sign::Pos) => {
@@ -806,12 +856,7 @@ pub fn l1line_with_initial_guess<const NORMALIZE_INPUT: bool>(
                 uncertainty.unwrap_or_default(),
                 DoubleIntervalSize,
             )
-            .take_until(|obs_state| {
-                (obs_state.options[0].slope - obs_state.options[1].slope).abs()
-                    < Floating::from(1e-15)
-            }) // stop iteration once the interval gets *tiny* (if that ever happens)
-            .take(max_steps) // at most this many iterations, then we bail out
-            .last()
+            .run_to_convergence(max_steps, MINIMAL_INTERVAL_SIZE)
             .map(|obs_state| {
                 (
                     obs_state
@@ -1083,12 +1128,7 @@ pub fn l1line_with_info<const NORMALIZE_INPUT: bool>(
                 Uncertainty::default(),
                 DoubleIntervalSize,
             )
-            .take_until(|obs_state| {
-                (obs_state.options[0].slope - obs_state.options[1].slope).abs()
-                    < Floating::from(1e-15)
-            }) // stop iteration once the interval gets *tiny* (if that ever happens)
-            .take(max_steps) // at most this many iterations, then we bail out
-            .last()
+            .run_to_convergence(max_steps, MINIMAL_INTERVAL_SIZE)
             .map(|obs_state| {
                 (
                     obs_state
@@ -1192,12 +1232,7 @@ impl<'a, const NORMALIZE_INPUT: bool> Iterator for WindowedPalb<'a, NORMALIZE_IN
 
         // we now do the same thing as in the non-windowed case
         let sol = solver
-            .take_until(|obs_state| {
-                (obs_state.options[0].slope - obs_state.options[1].slope).abs()
-                    < Floating::from(1e-15)
-            }) // stop iteration once the interval gets *tiny* (if that ever happens)
-            .take(self.max_steps) // at most this many iterations, then we bail out
-            .last()
+            .run_to_convergence(self.max_steps, MINIMAL_INTERVAL_SIZE)
             .map(|obs_state| {
                 (
                     obs_state
@@ -1234,6 +1269,10 @@ impl<'a, const NORMALIZE_INPUT: bool> Iterator for WindowedPalb<'a, NORMALIZE_IN
 #[cfg(test)]
 mod tests_bisect {
 
+    use crate::Dual;
+    use crate::ObjectiveType;
+    use crate::compute_subgrad_bound;
+    use crate::interval::ClosedInterval;
     use crate::l1line;
     use crate::l1line_with_initial_guess;
     use crate::objective_value;
@@ -1428,5 +1467,215 @@ mod tests_bisect {
         println!("res = {:?}", res);
         // std::hint::black_box(res);
         // panic!()
+    }
+
+    #[test]
+    fn degenerate_input() {
+        let z = Floating::from(0.0);
+        let o = Floating::from(1.0);
+        let points = vec![
+            PrimalPoint::new(o, z),
+            PrimalPoint::new(o, z),
+            PrimalPoint::new(o, z),
+            PrimalPoint::new(o, z),
+            PrimalPoint::new(o, z),
+            PrimalPoint::new(o, z),
+            PrimalPoint::new(o, z),
+            PrimalPoint::new(o, z),
+            PrimalPoint::new(z, o),
+        ];
+        // ODD Case: Unique Median
+        let median_idx = points.len() / 2;
+
+        for slope in [
+            Floating::from(0.0),
+            Floating::from(1.0),
+            Floating::from(-1.0),
+        ] {
+            let mut lines = points
+                .iter()
+                .map(|p| {
+                    let line = p.dual();
+                    (line, line.eval_at(slope))
+                })
+                .collect::<Vec<_>>();
+
+            // In the odd case, the partition for min and max is the same.
+            // We can compute both bounds at once.
+            let (median_line, bounds) = compute_subgrad_bound(
+                &mut lines,
+                median_idx,
+                [ObjectiveType::Minimize, ObjectiveType::Maximize],
+            );
+            println!(
+                "Determined ∂J({}) = {:?}, median_line({}) = {:?}",
+                slope, bounds, slope, median_line
+            );
+        }
+        let mut points = points;
+        let sol = l1line(&mut points);
+        dbg!(sol);
+    }
+
+    #[test]
+    fn degenerate_input_even() {
+        let z = Floating::from(0.0);
+        let o = Floating::from(1.0);
+        let points = vec![
+            PrimalPoint::new(o, z),
+            PrimalPoint::new(o, z),
+            PrimalPoint::new(o, z),
+            PrimalPoint::new(z, o),
+        ];
+        // EVEN Case: Lower and Upper Median
+        let n = points.len();
+        let upper_median_idx = n / 2;
+        let lower_median_idx = upper_median_idx - 1;
+
+        for slope in [
+            Floating::from(0.0),
+            Floating::from(1.0),
+            Floating::from(-1.0),
+        ] {
+            let mut lines = points
+                .iter()
+                .map(|p| {
+                    let line = p.dual();
+                    (line, line.eval_at(slope))
+                })
+                .collect::<Vec<_>>();
+
+            let (median_line, [s_max]) =
+                compute_subgrad_bound(&mut lines, upper_median_idx, [ObjectiveType::Maximize]);
+            dbg!(
+                compute_subgrad_bound(
+                    &mut lines,
+                    upper_median_idx,
+                    [ObjectiveType::Minimize, ObjectiveType::Maximize]
+                )
+                .1
+            );
+            let (_, [s_min]) =
+                compute_subgrad_bound(&mut lines, lower_median_idx, [ObjectiveType::Minimize]);
+            dbg!(
+                compute_subgrad_bound(
+                    &mut lines,
+                    lower_median_idx,
+                    [ObjectiveType::Minimize, ObjectiveType::Maximize]
+                )
+                .1
+            );
+
+            let bounds = [s_min, s_max];
+            println!(
+                "Determined ∂J({}) = {:?}, median_line({}) = {:?}",
+                slope, bounds, slope, median_line
+            );
+        }
+        let mut points = points;
+        let sol = l1line(&mut points);
+        dbg!(sol);
+        // panic!()
+    }
+
+    // Regression test for reviewer example's early termination
+    #[test]
+    fn tiny_initial_interval_does_not_terminate_early() {
+        let f = Floating::from;
+        let eps = f(1e-14);
+        let points = vec![
+            PrimalPoint::new(f(0.0), f(0.0)),
+            PrimalPoint::new(f(1.0), f(1.0)),
+            PrimalPoint::new(f(2.0), f(2.0)),
+            PrimalPoint::new(f(3.0), f(3.0)),
+            PrimalPoint::new(f(4.0), eps),
+        ];
+        let exact_optimum = f(4.0) - eps;
+        let line = l1line(&mut points.clone()).unwrap();
+        // y = x fits four of five points exactly, and no other line has a lower L1 cost
+        dbg!(objective_value(line, &points) - exact_optimum);
+        assert!((objective_value(line, &points) - exact_optimum).abs() < 1e-9);
+    }
+
+    /// During the expansion phase the interval must satisfy
+    ///   * width_0 = 2 µ|m0|
+    ///   * b_{k+1} - a_{k+1} = 2 (b_k - a_k)
+    ///   * consecutive intervals share exactly one endpoint (the new interval starts at the
+    ///     *outer* end of the old one, in the direction of the minimizer).
+    #[test]
+    fn expansion_interval_width_doubles() {
+        use crate::{DoubleIntervalSize, PalbGen, Uncertainty};
+
+        let f = Floating::from;
+        let mu = 0.1;
+
+        // (m0, ground-truth slope): both signs of m0 and both expansion directions.
+        for (m0, true_slope) in [(1.0, 100.0), (1.0, -100.0), (-1.0, 100.0), (-1.0, -100.0)] {
+            let ground_truth = PrimalLine {
+                coords: (f(true_slope), f(0.0)),
+            };
+            let mut points = generate_random_points(1000, 42, ground_truth);
+            let h = mu * f64::abs(m0);
+
+            let solver = PalbGen::new(f(m0), &mut points, Uncertainty(f(mu)), DoubleIntervalSize);
+
+            // (num_expansion, left, right) for each state of the expansion phase
+            let mut intervals: Vec<(usize, f64, f64)> = Vec::new();
+            for state in solver {
+                if state.info.num_subdiv > 0 {
+                    break; // expansion phase is over
+                }
+                let [s0, s1] = state.options.map(|o| o.slope.into_inner());
+                let (lo, hi) = (s0.min(s1), s0.max(s1));
+                // skip repeated states that did not expand (e.g. a final stationary state)
+                if intervals
+                    .last()
+                    .is_some_and(|&(k, ..)| k == state.info.num_expansion)
+                {
+                    continue;
+                }
+                intervals.push((state.info.num_expansion, lo, hi));
+            }
+
+            // d ≈ 100, h = 0.1  =>  we expect around 8 expansions
+            assert!(
+                intervals.len() >= 6,
+                "m0={m0}, slope={true_slope}: only {} intervals",
+                intervals.len()
+            );
+
+            // initial interval [m0 - h, m0 + h]
+            let (k0, lo0, hi0) = intervals[0];
+            assert_eq!(k0, 0);
+            assert_abs_diff_eq!(hi0 - lo0, 2.0 * h, epsilon = 1e-9);
+
+            for (w, pair) in intervals.windows(2).enumerate() {
+                let (k_old, lo_old, hi_old) = pair[0];
+                let (k_new, lo_new, hi_new) = pair[1];
+                assert_eq!(k_new, k_old + 1);
+
+                // doubling: b_{k+1} - a_{k+1} = 2 (b_k - a_k)
+                assert_abs_diff_eq!(hi_new - lo_new, 2.0 * (hi_old - lo_old), epsilon = 1e-9);
+                // closed form: width after k expansions is 2^{k+1} h
+                assert_abs_diff_eq!(
+                    hi_new - lo_new,
+                    2.0_f64.powi(k_new as i32 + 1) * h,
+                    epsilon = 1e-9
+                );
+
+                // the intervals intersect in a single point, on the side of the minimizer
+                if true_slope > 0.0 {
+                    assert_eq!(
+                        lo_new, hi_old,
+                        "m0={m0}, step {w}: not extending from outer end"
+                    );
+                } else {
+                    assert_eq!(
+                        hi_new, lo_old,
+                        "m0={m0}, step {w}: not extending from outer end"
+                    );
+                }
+            }
+        }
     }
 }
