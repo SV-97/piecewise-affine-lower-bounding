@@ -1,6 +1,6 @@
 [package]
 name = "palb_py"
-version = "0.1.2"
+version = "0.1.4"
 edition = "2021"
 description = "A fast and exact method for solving least absolute deviations line problems (Affine-linear L1 regression)."
 authors = ["Stefan Volz <volzstefan97@googlemail.com>"]
@@ -19,4 +19,4 @@ crate-type = ["cdylib"]
 # "abi3-py39" tells pyo3 (and maturin) to build using the stable ABI with minimum Python version 3.9
 pyo3 = { version = "0.27", features = ["extension-module", "abi3-py39"] }
 numpy = "0.27"
-palb = { version = "0.1.2", path = "../palb" }
+palb = { version = "0.1.4", path = "../palb" }
